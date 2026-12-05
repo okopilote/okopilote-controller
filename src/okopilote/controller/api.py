@@ -16,13 +16,7 @@ class API:
 
         @mybottle.get("/api/controller")
         def api_get_controller():
-            data = {
-                "is_alive": self.app.controller.is_alive(),
-                "cold_rooms": [
-                    {"name": r.name, "temp_deviation": r.temp_deviation}
-                    for r in self.app.controller.cold_rooms
-                ],
-            }
+            data = {"is_alive": self.app.controller.is_alive()}
             for k in [
                 "accept_ctrl",
                 "force_heat",
@@ -53,9 +47,7 @@ class API:
 
         @mybottle.get("/api/controller/dump")
         def api_dump_controller():
-            dump = {k: v for k, v in vars(self.app.controller).items() if k[0] != "_"}
-            dump.update({"is_alive": self.app.controller.is_alive()})
-            return dump
+            return self.app.controller.dump()
 
         @mybottle.get("/api/boiler/ambiant_temperature")
         def api_get_boiler_ambiant_temperature():

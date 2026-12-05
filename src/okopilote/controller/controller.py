@@ -1,6 +1,7 @@
 import logging
 import threading
 from time import time
+from statistics import mean
 
 logger = logging.getLogger(__name__)
 
@@ -9,6 +10,10 @@ class Controller(threading.Thread):
     """
     Control the boiler to keep rooms warm.
     """
+
+    @property
+    def accept_ctrl(self):
+        return self.boiler.accept_control if self.boiler else None
 
     def __init__(
         self,
@@ -28,6 +33,8 @@ class Controller(threading.Thread):
         super().__init__(name="controller")
 
         self.boiler = boiler
+        if dry_run:
+            self.boiler.enable_dry_run_mode()
         self.roomset = roomset
         self.period = period
         self.lo_watermk_gen = low_watermark_gen
@@ -40,8 +47,7 @@ class Controller(threading.Thread):
         self.room_sync_expir = room_sync_expiration
 
         self.fireon_allowed = None
-        self.cold_rooms = []
-        self.worse_deviation = 0
+        self.setpoint_delta = 0
 
         # Delay to wait between each cycle, in seconds
         self.wait_delay = self.period
@@ -55,10 +61,7 @@ class Controller(threading.Thread):
         self.warnings = []
 
         # Boiler data
-        self.accept_ctrl = None
         self.boiler_gen_heat = None
-        self.boiler_deliv_heat = None
-        self.boiler_heat_avail = None
         self.futur_circulator_state = None
         self.force_heat = False
         # Engine (boiler) starter
@@ -73,16 +76,13 @@ class Controller(threading.Thread):
                 self._do_core_stuff()
                 self.event.wait(self.wait_delay)
         except Exception as e:
-            logger.exception(("FATAL ERROR: {}").format(e))
-            self.errors.append("FATAL ERROR: {}".format(e))
+            logger.exception(f"FATAL ERROR: {e}")
+            self.errors.append(f"FATAL ERROR: {e}")
         try:
             self.boiler.release_heating()
         except Exception:
             pass
         logger.info("Controller stopped")
-
-    def stats(self):
-        return self._stats()
 
     def stop(self):
         """
@@ -96,12 +96,8 @@ class Controller(threading.Thread):
         try:
             # Collect boiler data
             self.boiler.acquire()
-            self.accept_ctrl = self.boiler.does_accept_ctrl()
-            new_boiler_gen_heat = self.boiler.is_gen_heat()
-            self.boiler_deliv_heat = self.boiler.is_deliv_heat()
-            self.boiler_heat_avail = self.boiler.is_heat_avail()
         except Exception as e:
-            errors.append(("Failed to request boiler data: {}").format(e))
+            errors.append(f"Failed to request boiler data: {e}")
             self.wait_delay = min(600, 2 * self.wait_delay)
             logger.error(errors[-1])
             self.errors = errors
@@ -109,6 +105,7 @@ class Controller(threading.Thread):
             return
 
         # Track boiler changes
+        new_boiler_gen_heat = self.boiler.generating_heat
         if new_boiler_gen_heat is not self.boiler_gen_heat:
             if self.boiler_gen_heat is None and self.no_delay_on_start:
                 self.boiler_change_time = None
@@ -126,22 +123,22 @@ class Controller(threading.Thread):
             self.fireon_allowed = True
 
         # Check that the controller is requested
-        if not self.accept_ctrl:
+        if not self.boiler.accept_control:
             self.errors = errors
             self.warnings = warnings
             self.wait_delay = self.period
             return
 
         # Compute offset for temperature setpoint
-        if self.boiler_gen_heat:
+        if self.boiler.generating_heat or self.boiler.heat_very_high:
             self.set_offset = self.hi_watermk_gen
             self.starter = False
-        elif self.boiler_deliv_heat and self.boiler_heat_avail:
+        elif self.boiler.delivering_heat and self.boiler.heat_high:
             self.set_offset = self.hi_watermk_deliv
             self.starter = False
         elif self.starter:
             self.set_offset = self.hi_watermk_gen
-        elif self.boiler_heat_avail:
+        elif self.boiler.heat_high:
             self.set_offset = self.lo_watermk_deliv
         else:
             self.set_offset = self.lo_watermk_gen
@@ -154,60 +151,76 @@ class Controller(threading.Thread):
             logger.error(errors[-1])
         for id_, r in self.roomset.rooms.items():
             if r.temp_deviation is None:
-                warnings.append(f"Room ''{id_}' does'nt know its temperature deviation")
+                warnings.append(f"Room '{id_}' doesn't know its temperature deviation")
 
-        # Compute heat necessity
-        self.cold_rooms = [
-            r
-            for r in self.roomset.rooms.values()
-            if r.temp_deviation is not None
-            and r.temp_deviation < 0
-            and r.sync_time > time() - self.room_sync_expir
-        ]
+        # Calculate room setpoint delta.
+        # Boilers may define their water temperature set point function of the delta
+        # between ambiant temperature and temperature set point. For this reason, we
+        # compute an optimized delta to send to the boiler regulation.
+        # The formula is: delta = √(mean(X1², X2², …, Xn²))
+        # with Xi = negative deviation of room i or zéro.
+        room_squares = []
+        for r in self.roomset.rooms.values():
+            # Ignore rooms with outdated temperature measures
+            if r.sync_time > (time() - self.room_sync_expir):
+                if r.temp_deviation and r.temp_deviation < 0:
+                    room_squares.append(r.temp_deviation**2)
+                else:
+                    # A non-negative will become 0
+                    room_squares.append(0)
+
+        self.setpoint_delta = mean(room_squares) ** 0.5
 
         # Make a decision
-        if self.cold_rooms:
-            self.worse_deviation = min([r.temp_deviation for r in self.cold_rooms])
-            if self.boiler_heat_avail or self.fireon_allowed or self.force_heat:
+        if round(self.setpoint_delta, 2) > 0:
+            if (
+                self.boiler.generating_heat
+                or self.boiler.heat_high
+                or self.fireon_allowed
+                or self.force_heat
+            ):
                 self.force_heat = True
-                # Force until upper offset is rised
+                # Force until upper offset is risen
                 if self.set_offset in [self.lo_watermk_gen, self.lo_watermk_deliv]:
                     self.starter = True
             else:
                 self.force_heat = False
-                warnings = (
-                    "Can't force heating because the boiler is off for"
-                    + " less than {} seconds"
-                ).format(self.boiler_min_off)
+                warnings.append(
+                    "Can't force heating because the boiler is off for less than "
+                    f"{self.boiler_min_off} seconds"
+                )
                 logger.warning(warnings[-1])
         else:
-            self.worse_deviation = 0
+            self.setpoint_delta = 0
             self.force_heat = False
 
         # Advertise present or futur circulator state to rooms
-        self.futur_circulator_state = self.boiler_deliv_heat or self.force_heat
+        self.futur_circulator_state = self.boiler.delivering_heat or self.force_heat
         try:
             self.roomset.controller_sync(circulator_runs=self.futur_circulator_state)
         except Exception as e:
-            errors.append("Rooms sync: {}".format(e))
+            errors.append(f"Rooms sync: {e}")
             logger.error(errors[-1])
 
         # Apply the decision
         try:
             if self.force_heat:
-                if not self.dry_run:
-                    self.boiler.force_heating(-self.worse_deviation)
+                self.boiler.force_heating(self.setpoint_delta)
             else:
-                if not self.dry_run:
-                    self.boiler.release_heating()
+                self.boiler.release_heating()
         except Exception as e:
-            errors.append(
-                "Failed to {} heating: {}".format(
-                    "force" if self.force_heat else "release", e
-                )
-            )
+            verb = "force" if self.force_heat else "release"
+            errors.append(f"Failed to {verb} heating: {e}")
             logger.error(errors[-1])
 
         self.errors = errors
         self.warnings = warnings
         self.wait_delay = self.period
+
+    def dump(self):
+        """Dump internal state as JSON"""
+
+        dump = {k: v for k, v in vars(self).items() if k[0] != "_"}
+        dump["is_alive"] = self.is_alive()
+        dump["boiler"] = self.boiler.dump()
+        return dump

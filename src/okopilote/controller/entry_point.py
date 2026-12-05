@@ -1,4 +1,5 @@
 import argparse
+import logging
 
 from .__about__ import __version__
 from .app import App
@@ -30,4 +31,10 @@ def run():
         help="perform a trial run with no changes made",
     )
     args = parser.parse_args()
+
+    # logging.basicConfig()
+    logging.basicConfig(format="{%(name)s} [%(levelname)s] %(message)s")
+    log_level = logging.DEBUG if args.verbose else logging.INFO
+    logging.getLogger("okopilote").setLevel(log_level)
+
     App.start(config_file=args.conf, dry_run=args.dry_run)
