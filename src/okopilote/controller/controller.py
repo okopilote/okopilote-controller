@@ -2,7 +2,8 @@ import logging
 import threading
 from time import time
 from statistics import mean
-from types import SimpleNamespace
+
+from .cycle_state import CycleState
 
 logger = logging.getLogger(__name__)
 
@@ -24,14 +25,13 @@ class Controller(threading.Thread):
         room_sync_expiration=600,
         dry_run=False,
     ):
-
         super().__init__(name="controller")
-
         self.boiler = boiler
         if dry_run:
             self.boiler.enable_dry_run_mode()
         self.roomset = roomset
         self.period = period
+        CycleState.default_delay = period
         self.lo_watermk_gen = low_watermark_gen
         self.hi_watermk_gen = high_watermark_gen
         self.lo_watermk_deliv = low_watermark_avail
@@ -40,59 +40,49 @@ class Controller(threading.Thread):
         self.no_delay_on_start = no_delay_on_start
         self.dry_run = dry_run
         self.room_sync_expir = room_sync_expiration
-        self.livedata = None
-
-        # Delay to wait between each cycle, in seconds
-        self.wait_delay = self.period
         # Used to terminate the thread
         self._event = threading.Event()
         self._lock = threading.Lock()
         self.errors = []
         self.warnings = []
+        self._last_cycle = CycleState(None, None, None, False)
 
-        # Boiler data
-        self._prev_boiler_gen_heat = None
-        self._prev_force_heat = False
-        # Engine… no, *boiler* starter
-        self._prev_starter = False
-        # Track boiler status in order to avoid changing it too often
-        self._prev_boiler_change_time = None
+    def add_error(self, msg):
+        self.errors.append(msg)
+        logger.error(msg)
 
-    @property
-    def accept_ctrl(self):
-        return self.boiler.accept_control if self.boiler else None
+    def add_warning(self, msg):
+        self.warnings.append(msg)
+        logger.warning(msg)
 
     def dump(self):
         """Dump internal state as JSON"""
-        dump = {
-            k: v
-            for k, v in vars(self).items()
-            if not k.startswith("_") or k.startswith("_prev_")
-        }
+        dump = {k: v for k, v in vars(self).items() if not k.startswith("_")}
+        dump["state"] = vars(self._last_cycle)
         dump["is_alive"] = self.is_alive()
         dump["boiler"] = self.boiler.dump()
         return dump
 
     def run(self):
+        logger.info("Controller started")
         try:
-            logger.info("Controller started")
             while not self._event.is_set():
-                self._do_core_stuff()
-                self._event.wait(self.wait_delay)
+                self._last_cycle = self._run_cycle()
+                self._event.wait(self._last_cycle.next_delay)
         except Exception as e:
             logger.exception(f"FATAL ERROR: {e}")
             self.errors.append(f"FATAL ERROR: {e}")
+
         try:
             self.boiler.release_heating()
-            self._sync_rooms(circulator_runs=False)
-        except Exception:
-            pass
+        except Exception as e:
+            self.add_error(f"Failed to release heating: {e}")
+
+        self._sync_rooms(circulator_runs=False)
         logger.info("Controller stopped")
 
     def stop(self):
-        """
-        End the thread.
-        """
+        """End the thread"""
         logging.info("Shutdown order received")
         self._event.set()
 
@@ -115,11 +105,11 @@ class Controller(threading.Thread):
 
     def _compute_boiler_change_time(self):
         """Track boiler change time"""
-        if self.boiler.generating_heat is self._prev_boiler_gen_heat:
-            return self._prev_boiler_change_time
+        if self.boiler.generating_heat is self._last_cycle.boiler_gen_heat:
+            return self._last_cycle.boiler_change_time
         else:
             # Has the program been recently started?
-            if self._prev_boiler_gen_heat is None and self.no_delay_on_start:
+            if self._last_cycle.boiler_gen_heat is None and self.no_delay_on_start:
                 return None
             else:
                 verb = "now" if self.boiler.generating_heat else "no more"
@@ -137,7 +127,7 @@ class Controller(threading.Thread):
             return True
 
     def _compute_heat_enforcing(
-        self, fire_on_allowed, set_offset, starter, setpoint_delta, warnings
+        self, fire_on_allowed, set_offset, starter, setpoint_delta
     ):
         """Make a decision on enforcing heat or not"""
         if setpoint_delta > 0:
@@ -145,7 +135,7 @@ class Controller(threading.Thread):
                 self.boiler.generating_heat
                 or self.boiler.heat_high
                 or fire_on_allowed
-                or self._prev_force_heat
+                or self._last_cycle.force_heat
             ):
                 force_heat = True
                 # Force until upper offset is risen
@@ -153,11 +143,10 @@ class Controller(threading.Thread):
                     starter = True
             else:
                 force_heat = False
-                warnings.append(
+                self.add_warning(
                     "Can't force heating because the boiler is off for less than "
                     f"{self.boiler_min_off} seconds"
                 )
-                logger.warning(warnings[-1])
         else:
             force_heat = False
 
@@ -174,15 +163,15 @@ class Controller(threading.Thread):
         return round(mean(squares) ** 0.5, 4)
 
     def _compute_setpoint_offset(self, minimum_offset=None):
-        """Compute offset, for temperature setpoint, and starter"""
-        starter = self._prev_starter
+        """Compute offset for temperature setpoint, and starter"""
+        starter = self._last_cycle.starter
         if self.boiler.generating_heat:
             offset = self.hi_watermk_gen
             starter = False
         elif self.boiler.delivering_heat and self.boiler.heat_high:
             offset = self.hi_watermk_deliv
             starter = False
-        elif self._prev_starter:
+        elif self._last_cycle.starter:
             offset = self.hi_watermk_gen
         elif self.boiler.heat_high:
             offset = self.lo_watermk_deliv
@@ -193,70 +182,6 @@ class Controller(threading.Thread):
             return max(offset, minimum_offset), starter
         else:
             return offset, starter
-
-    def _do_core_stuff(self):
-        self.wait_delay = self.period
-        self.errors = []
-        self.warnings = []
-        # Store live data in a structure in order to dump it later easily
-        ld = SimpleNamespace()
-
-        try:
-            # Collect boiler data
-            self.boiler.acquire()
-        except Exception as e:
-            self.errors.append(f"Failed to request boiler data: {e}")
-            logger.error(self.errors[-1])
-            self.wait_delay = min(600, 2 * self.wait_delay)
-            return
-
-        boiler_change_time = self._compute_boiler_change_time()
-        ld.fire_on_allowed = self._compute_fire_on_authz(boiler_change_time)
-
-        # Check that the controller is requested
-        if not self.boiler.accept_control:
-            self.livedata = ld
-            return
-
-        ld.anti_overheat_offset = self._compute_anti_overheating_offset()
-        ld.set_offset, starter = self._compute_setpoint_offset(ld.anti_overheat_offset)
-
-        # Sync rooms
-        self._sync_rooms(temp_set_offset=ld.set_offset)
-        for id_, r in self.roomset.rooms.items():
-            if r.temp_deviation is None:
-                self.warnings.append(f"Room '{id_}': no known temperature deviation")
-
-        ld.setpoint_delta = self._compute_setpoint_delta()
-        force_heat, starter = self._compute_heat_enforcing(
-            fire_on_allowed=ld.fire_on_allowed,
-            set_offset=ld.set_offset,
-            starter=starter,
-            setpoint_delta=ld.setpoint_delta,
-            warnings=self.warnings,
-        )
-
-        # Advertise present or futur circulator state to rooms
-        ld.futur_circulator_state = self.boiler.delivering_heat or force_heat
-        self._sync_rooms(circulator_runs=ld.futur_circulator_state)
-
-        # Apply the decision
-        try:
-            if force_heat:
-                self.boiler.force_heating(ld.setpoint_delta)
-            else:
-                self.boiler.release_heating()
-        except Exception as e:
-            verb = "force" if force_heat else "release"
-            self.errors.append(f"Failed to {verb} heating: {e}")
-            logger.error(self.errors[-1])
-
-        # Now that the cycle is over, store data outside of this scope
-        self._prev_boiler_gen_heat = self.boiler.generating_heat
-        self._prev_starter = starter
-        self._prev_force_heat = force_heat
-        self._prev_boiler_change_time = boiler_change_time
-        self.livedata = vars(ld)
 
     def _get_room_deviations(self):
         """Get room temperature deviations relatives to their offset"""
@@ -272,10 +197,60 @@ class Controller(threading.Thread):
 
         return room_deviations
 
+    def _run_cycle(self):
+        # Create a new cycle state from the previous one
+        c = self._last_cycle.next_cycle()
+        self.errors, self.warnings = [], []
+        # Collect boiler data
+        try:
+            self.boiler.acquire()
+        except Exception as e:
+            self.add_error(f"Failed to request boiler data: {e}")
+            # Increment wait delay
+            c.next_delay = max(3600, min(60, 1.5 * self._last_cycle.next_delay))
+            return c
+
+        c.boiler_gen_heat = self.boiler.generating_heat
+        c.boiler_change_time = self._compute_boiler_change_time()
+        c.fire_on_allowed = self._compute_fire_on_authz(c.boiler_change_time)
+        # Check that the controller is requested
+        if not self.boiler.accept_control:
+            return c
+
+        c.anti_overheat_offset = self._compute_anti_overheating_offset()
+        c.set_offset, c.starter = self._compute_setpoint_offset(c.anti_overheat_offset)
+        # Sync rooms
+        self._sync_rooms(temp_set_offset=c.set_offset)
+        for id_, r in self.roomset.rooms.items():
+            if r.temp_deviation is None:
+                self.add_warning(f"Room '{id_}': no known temperature deviation")
+
+        c.setpoint_delta = self._compute_setpoint_delta()
+        c.force_heat, c.starter = self._compute_heat_enforcing(
+            fire_on_allowed=c.fire_on_allowed,
+            set_offset=c.set_offset,
+            starter=c.starter,
+            setpoint_delta=c.setpoint_delta,
+        )
+        # Advertise present or futur circulator state to rooms
+        c.futur_circulator_state = self.boiler.delivering_heat or c.force_heat
+        self._sync_rooms(circulator_runs=c.futur_circulator_state)
+
+        # Apply the decision
+        try:
+            if c.force_heat:
+                self.boiler.force_heating(c.setpoint_delta)
+            else:
+                self.boiler.release_heating()
+        except Exception as e:
+            verb = "force" if c.force_heat else "release"
+            self.add_error(f"Failed to {verb} heating: {e}")
+
+        return c
+
     def _sync_rooms(self, **kwargs):
         """Synchronize roomset data with the real rooms"""
         try:
             self.roomset.controller_sync(**kwargs)
         except Exception as e:
-            self.errors.append(f"Rooms sync: {e}")
-            logger.error(self.errors[-1])
+            self.add_error(f"Rooms sync: {e}")

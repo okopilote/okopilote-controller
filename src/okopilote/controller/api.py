@@ -3,6 +3,8 @@ from time import sleep
 
 from bottle import Bottle, JSONPlugin, abort, static_file
 
+from okopilote.controller.controller import Controller
+
 
 class API:
 
@@ -13,21 +15,6 @@ class API:
 
     def start(self):
         mybottle = Bottle()
-
-        @mybottle.get("/api/controller")
-        def api_get_controller():
-            data = {"is_alive": self.controller.is_alive()}
-            for k in [
-                "accept_ctrl",
-                "force_heat",
-                "set_offset",
-                "boiler_change_time",
-                "fireon_allowed",
-                "errors",
-                "warnings",
-            ]:
-                data[k] = getattr(self.controller, k)
-            return data
 
         @mybottle.get("/api/controller/stop")
         def api_stop_controller():
