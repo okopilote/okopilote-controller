@@ -9,9 +9,10 @@ class RoomError(Exception):
 
 
 class RoomSet:
-    def __init__(self, URIs=[]):
+    def __init__(self, URIs=()):
         self.uris = URIs
         self.rooms = {}
+        self.set_offset = None
 
     def _api_controller_sync(self, uri, data):
         url = uri + "/controller_sync"
@@ -42,6 +43,7 @@ class RoomSet:
         data = {}
         if temp_set_offset is not None:
             data["temp_set_offset"] = temp_set_offset
+            self.set_offset = temp_set_offset
         if circulator_runs is not None:
             data["circulator_runs"] = circulator_runs
 

@@ -6,8 +6,8 @@ from bottle import Bottle, JSONPlugin, abort, static_file
 
 class API:
 
-    def __init__(self, app, host="127.0.0.1", port="8881"):
-        self.app = app
+    def __init__(self, controller, host="127.0.0.1", port="8881"):
+        self.controller = controller
         self.host = host
         self.port = port
 
@@ -16,7 +16,7 @@ class API:
 
         @mybottle.get("/api/controller")
         def api_get_controller():
-            data = {"is_alive": self.app.controller.is_alive()}
+            data = {"is_alive": self.controller.is_alive()}
             for k in [
                 "accept_ctrl",
                 "force_heat",
@@ -26,33 +26,28 @@ class API:
                 "errors",
                 "warnings",
             ]:
-                data[k] = getattr(self.app.controller, k)
+                data[k] = getattr(self.controller, k)
             return data
-
-        @mybottle.get("/api/controller/restart")
-        def api_restart_controller():
-            self.app.restart()
-            return {"success": self.app.controller.is_alive() is True}
 
         @mybottle.get("/api/controller/stop")
         def api_stop_controller():
-            if self.app.controller.is_alive():
-                self.app.controller.stop()
+            if self.controller.is_alive():
+                self.controller.stop()
                 sleep(0.5)
-                if self.app.controller.is_alive():
+                if self.controller.is_alive():
                     sleep(1)
-                return {"success": self.app.controller.is_alive() is False}
+                return {"success": self.controller.is_alive() is False}
             else:
                 return "Already stopped"
 
         @mybottle.get("/api/controller/dump")
         def api_dump_controller():
-            return self.app.controller.dump()
+            return self.controller.dump()
 
         @mybottle.get("/api/boiler/ambiant_temperature")
         def api_get_boiler_ambiant_temperature():
             try:
-                return str(self.app.controller.boiler.ambiant_temperature)
+                return str(self.controller.boiler.ambiant_temperature)
             except NotImplementedError:
                 abort(
                     404, "Boiler object does not implement ambiant temperature sensor"
